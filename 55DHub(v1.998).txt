@@ -1,0 +1,817 @@
+-- Carrega a biblioteca Rayfield
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+
+-- Serviços do Roblox
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local GuiService = game:GetService("GuiService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local player = Players.LocalPlayer
+local mouse = player:GetMouse()
+
+-- Configurações do Farm A -> B
+local A = Vector3.new(-3743, 18, -6409)
+local B = Vector3.new(-3292, 21, 2070)
+local DISTANCIA_FORA_ROTA = 150 -- Se estiver mais longe que isso de A e de B, teleporta direto para A
+
+-- Configuração da Área do Auto Drift (Retângulo)
+local P1 = Vector3.new(-1390, 10, -632)
+local P2 = Vector3.new(-1118, 10, -1134)
+
+local centroX = (P1.X + P2.X) / 2
+local centroZ = (P1.Z + P2.Z) / 2
+local centroY = 10
+local centroCirculo = Vector3.new(centroX, centroY, centroZ)
+
+local largura = math.abs(P1.X - P2.X)
+local comprimento = math.abs(P1.Z - P2.Z)
+local raioCirculo = (math.min(largura, comprimento) / 2) - 15
+
+-- Configuração do Auto Refuel
+local POS_BOMBA_ANTIGA = Vector3.new(-1467, 10, -90)
+local POS_BOMBA_NOVA = Vector3.new(-1467, 11, -94)
+local RAIO_PROXIMITY_BOMBA = 35
+local TEMPO_ESPERA_BOMBA_ANTIGA = 5
+local LIMITE_COMBUSTIVEL = 5
+local TEMPO_ESPERA_REFUEL = 25
+local INTERVALO_CLIQUE_UI = 3 -- Intervalo entre cada etapa da UI (suba para 5 se precisar)
+local OFFSET_ESQUERDA_CARRO = 4.5 -- Distância para a esquerda do carro (lado do motorista)
+local MAX_TENTATIVAS_SENTAR = 4
+local MAX_FALHAS_CARRO_AUSENTE = 3
+
+local velocidade = 61
+local destino = B
+local conexaoFarm = nil
+local conexaoDrift = nil
+local conexaoNoclip = nil
+
+-- Estados de controle
+local blocoNeonAtivo = false
+local autoRefuelAtivo = false
+local executandoRefuel = false
+local modoAtivoAntesRefuel = nil -- "farm", "drift" ou nil
+local cframeCarroSalvo = nil
+local falhasCarroAusente = 0
+
+-- Funções auxiliares de veículo e personagem
+local function getCarro()
+	local vehiclesFolder = Workspace:FindFirstChild("Vehicles")
+	if not vehiclesFolder then return nil end
+	local carro = vehiclesFolder:FindFirstChild(player.Name .. "'s Vehicle_1")
+	if not carro then return nil end
+	if carro:IsA("Model") then
+		local base = carro.PrimaryPart or carro:FindFirstChildWhichIsA("BasePart")
+		if not base or base.Position.Y < -150 then
+			return nil
+		end
+	elseif carro:IsA("BasePart") then
+		if carro.Position.Y < -150 then
+			return nil
+		end
+	end
+	return carro
+end
+
+local function getCFrameCarro(carro)
+	if not carro then return nil end
+	if carro:IsA("Model") then
+		if carro.PrimaryPart then
+			return carro.PrimaryPart.CFrame
+		end
+		local base = carro:FindFirstChildWhichIsA("BasePart")
+		if base then return base.CFrame end
+	elseif carro:IsA("BasePart") then
+		return carro.CFrame
+	end
+	return nil
+end
+
+local function getRoot()
+	local char = player.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+	local char = player.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function estaSentadoNoCarro(carro)
+	local hum = getHumanoid()
+	if not hum or not hum.SeatPart then return false end
+	if not carro then return true end
+	return hum.SeatPart:IsDescendantOf(carro)
+end
+
+local function getTargetPart()
+	local char = player.Character
+	if not char then return nil end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.SeatPart then
+		local seat = humanoid.SeatPart
+		local vehicle = seat.Parent
+		if vehicle:IsA("Model") then
+			return vehicle.PrimaryPart or vehicle:FindFirstChildWhichIsA("BasePart") or seat
+		else
+			return seat
+		end
+	else
+		return char:FindFirstChild("HumanoidRootPart")
+	end
+end
+
+local function posicionarAlvo(alvo, cframeDestino)
+	if not alvo then return end
+	if alvo.Parent and alvo.Parent:IsA("Model") and alvo.Parent.PrimaryPart then
+		alvo.Parent:SetPrimaryPartCFrame(cframeDestino)
+	else
+		alvo.CFrame = cframeDestino
+	end
+end
+
+-- Função de Noclip (Apenas para o Player, nunca mexendo no veículo)
+local function ativarNoclip()
+	if conexaoNoclip then conexaoNoclip:Disconnect() end
+
+	conexaoNoclip = RunService.Stepped:Connect(function()
+		local char = player.Character
+		if not char then return end
+
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") then
+				p.CanCollide = false
+			end
+		end
+	end)
+end
+
+local function desativarNoclip()
+	if conexaoNoclip then
+		conexaoNoclip:Disconnect()
+		conexaoNoclip = nil
+	end
+end
+
+-- Funções de controle do Farm e Drift
+local function pararFarm()
+	desativarNoclip()
+	if conexaoFarm then
+		conexaoFarm:Disconnect()
+		conexaoFarm = nil
+	end
+end
+
+local function pararDrift()
+	desativarNoclip()
+	if conexaoDrift then
+		conexaoDrift:Disconnect()
+		conexaoDrift = nil
+	end
+end
+
+local function iniciarFarm()
+	pararFarm()
+	pararDrift()
+	ativarNoclip()
+
+	local target = getTargetPart()
+	if target then
+		local posAtual = target.Position
+		if target.Parent and target.Parent:IsA("Model") and target.Parent.PrimaryPart then
+			posAtual = target.Parent.PrimaryPart.Position
+		end
+
+		local distA = (posAtual - A).Magnitude
+		local distB = (posAtual - B).Magnitude
+
+		if distA > DISTANCIA_FORA_ROTA and distB > DISTANCIA_FORA_ROTA then
+			posicionarAlvo(target, CFrame.new(A + Vector3.new(0, 3, 0)))
+			destino = B
+		else
+			destino = (distA < distB) and B or A
+		end
+	else
+		destino = B
+	end
+
+	conexaoFarm = RunService.Heartbeat:Connect(function(dt)
+		local target = getTargetPart()
+		if not target then return end
+
+		local modeloCarro = nil
+		local parteMovimento = target
+		if target.Parent and target.Parent:IsA("Model") and target.Parent.PrimaryPart then
+			modeloCarro = target.Parent
+			parteMovimento = modeloCarro.PrimaryPart
+		end
+
+		local posAtual = parteMovimento.Position
+		local alvoPlano = Vector3.new(destino.X, posAtual.Y, destino.Z)
+		local falta = alvoPlano - posAtual
+		local distancia = falta.Magnitude
+		local passo = velocidade * dt
+
+		if distancia <= passo then
+			local novoCFrame = CFrame.new(destino.X, math.max(posAtual.Y, destino.Y), destino.Z)
+			if modeloCarro then
+				modeloCarro:SetPrimaryPartCFrame(novoCFrame)
+			else
+				parteMovimento.CFrame = novoCFrame
+			end
+			destino = (destino == B) and A or B
+		else
+			local direcao = falta.Unit
+			local velocidadeVetorial = direcao * velocidade
+
+			if modeloCarro then
+				parteMovimento.AssemblyLinearVelocity = Vector3.new(velocidadeVetorial.X, 0, velocidadeVetorial.Z)
+				parteMovimento.AssemblyAngularVelocity = Vector3.zero
+
+				local plano = Vector3.new(direcao.X, 0, direcao.Z)
+				if plano.Magnitude > 0.01 then
+					parteMovimento.CFrame = CFrame.lookAt(posAtual, posAtual + plano)
+				end
+			else
+				parteMovimento.AssemblyLinearVelocity = velocidadeVetorial
+				local plano = Vector3.new(direcao.X, 0, direcao.Z)
+				if plano.Magnitude > 0.01 then
+					parteMovimento.CFrame = CFrame.lookAt(posAtual, posAtual + plano)
+				end
+			end
+		end
+	end)
+end
+
+local function iniciarDrift()
+	pararFarm()
+	pararDrift()
+	ativarNoclip()
+
+	local angulo = 0
+
+	conexaoDrift = RunService.Heartbeat:Connect(function(dt)
+		local target = getTargetPart()
+		if not target then return end
+
+		local modeloCarro = nil
+		local parteMovimento = target
+		if target.Parent and target.Parent:IsA("Model") and target.Parent.PrimaryPart then
+			modeloCarro = target.Parent
+			parteMovimento = modeloCarro.PrimaryPart
+		end
+
+		local velocidadeAngular = (velocidade / raioCirculo)
+		angulo = angulo + (velocidadeAngular * dt)
+
+		local x = centroCirculo.X + math.cos(angulo) * raioCirculo
+		local z = centroCirculo.Z + math.sin(angulo) * raioCirculo
+		local novaPosicao = Vector3.new(x, centroY, z)
+
+		local xFuturo = centroCirculo.X + math.cos(angulo + 0.1) * raioCirculo
+		local zFuturo = centroCirculo.Z + math.sin(angulo + 0.1) * raioCirculo
+		local posFutura = Vector3.new(xFuturo, centroY, zFuturo)
+
+		local novoCFrame = CFrame.new(novaPosicao, posFutura) * CFrame.Angles(0, math.rad(180 + 45), 0)
+
+		if modeloCarro then
+			modeloCarro:SetPrimaryPartCFrame(novoCFrame)
+			parteMovimento.AssemblyLinearVelocity = Vector3.zero
+			parteMovimento.AssemblyAngularVelocity = Vector3.zero
+		else
+			parteMovimento.CFrame = novoCFrame
+			parteMovimento.AssemblyLinearVelocity = Vector3.zero
+		end
+	end)
+end
+
+-- ===== FUNÇÕES DO AUTO REFUEL =====
+
+local function clicarPosicaoTela(x, y)
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+		task.wait(0.08)
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	end)
+end
+
+local function dispararSinaisBotao(botao)
+	if not botao then return false end
+	local disparou = false
+	if typeof(firesignal) == "function" then
+		if botao:IsA("GuiButton") then
+			pcall(function() firesignal(botao.MouseButton1Down); disparou = true end)
+			pcall(function() firesignal(botao.MouseButton1Up); disparou = true end)
+			pcall(function() firesignal(botao.MouseButton1Click); disparou = true end)
+			pcall(function() firesignal(botao.Activated); disparou = true end)
+		end
+		for _, desc in ipairs(botao:GetDescendants()) do
+			if desc:IsA("GuiButton") then
+				pcall(function() firesignal(desc.MouseButton1Down); disparou = true end)
+				pcall(function() firesignal(desc.MouseButton1Up); disparou = true end)
+				pcall(function() firesignal(desc.MouseButton1Click); disparou = true end)
+				pcall(function() firesignal(desc.Activated); disparou = true end)
+			end
+		end
+	end
+	return disparou
+end
+
+local function clicarElementoUI(uiObj, vezes, usarCliqueFisicoBackup)
+	if not uiObj or not uiObj:IsA("GuiObject") then return false end
+	local totalCliques = vezes or 2
+	local insetTopLeft = GuiService:GetGuiInset()
+	local screenGui = uiObj:FindFirstAncestorOfClass("ScreenGui")
+
+	for i = 1, totalCliques do
+		local disparouSinal = dispararSinaisBotao(uiObj)
+
+		if (not disparouSinal) or usarCliqueFisicoBackup then
+			local pos = uiObj.AbsolutePosition
+			local size = uiObj.AbsoluteSize
+			local x = pos.X + (size.X * 0.5)
+			local y = pos.Y + (size.Y * 0.5)
+			if not screenGui or not screenGui.IgnoreGuiInset then
+				x = x + insetTopLeft.X
+				y = y + insetTopLeft.Y
+			end
+			clicarPosicaoTela(x, y)
+		end
+
+		if i < totalCliques then
+			task.wait(0.25)
+		end
+	end
+	return true
+end
+
+local function clicarMaximoSlider(sliderFrame)
+	if not sliderFrame or not sliderFrame:IsA("GuiObject") then return false end
+	local alvo = sliderFrame:FindFirstChild("Hit") or sliderFrame:FindFirstChild("Track") or sliderFrame
+	local insetTopLeft = GuiService:GetGuiInset()
+	local screenGui = alvo:FindFirstAncestorOfClass("ScreenGui")
+
+	local offsetX = (not screenGui or not screenGui.IgnoreGuiInset) and insetTopLeft.X or 0
+	local offsetY = (not screenGui or not screenGui.IgnoreGuiInset) and insetTopLeft.Y or 0
+
+	local inicioX = alvo.AbsolutePosition.X + 4 + offsetX
+	local fimX = alvo.AbsolutePosition.X + alvo.AbsoluteSize.X - 2 + offsetX
+	local meioY = alvo.AbsolutePosition.Y + (alvo.AbsoluteSize.Y / 2) + offsetY
+
+	pcall(function()
+		VirtualInputManager:SendMouseMoveEvent(inicioX, meioY, game)
+		VirtualInputManager:SendMouseButtonEvent(inicioX, meioY, 0, true, game, 1)
+		task.wait(0.06)
+		VirtualInputManager:SendMouseMoveEvent(fimX, meioY, game)
+		task.wait(0.08)
+		VirtualInputManager:SendMouseButtonEvent(fimX, meioY, 0, false, game, 1)
+		task.wait(0.15)
+		clicarPosicaoTela(fimX, meioY)
+	end)
+	return true
+end
+
+local function apertarTecla(keyCode)
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+		task.wait(0.14)
+		VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+	end)
+end
+
+local function travarNaBomba(ativar)
+	local root = getRoot()
+	if not root then return end
+	if ativar then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.Anchored = true
+	else
+		root.Anchored = false
+	end
+end
+
+local function solicitarArea(pos)
+	if not pos then return end
+	pcall(function()
+		if typeof(Workspace.RequestStreamAroundAsync) == "function" then
+			Workspace:RequestStreamAroundAsync(pos)
+		end
+	end)
+end
+
+local function buscarProximityPromptsBomba()
+	local prompts = {}
+	for _, desc in ipairs(Workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") then
+			local pos = nil
+			local parent = desc.Parent
+			if parent and parent:IsA("BasePart") then
+				pos = parent.Position
+			elseif parent and parent:IsA("Attachment") then
+				pos = parent.WorldPosition
+			elseif parent and parent:IsA("Model") then
+				local base = parent.PrimaryPart or parent:FindFirstChildWhichIsA("BasePart")
+				if base then pos = base.Position end
+			end
+
+			if pos and (pos - POS_BOMBA_NOVA).Magnitude <= RAIO_PROXIMITY_BOMBA then
+				table.insert(prompts, desc)
+			end
+		end
+	end
+	return prompts
+end
+
+local function acionarProximityBomba()
+	local prompts = buscarProximityPromptsBomba()
+	local prazo = os.clock() + 1.5
+	while #prompts == 0 and os.clock() < prazo do
+		task.wait(0.15)
+		prompts = buscarProximityPromptsBomba()
+	end
+
+	for _, prompt in ipairs(prompts) do
+		if prompt and prompt.Parent then
+			pcall(function()
+				if typeof(fireproximityprompt) == "function" then
+					fireproximityprompt(prompt)
+				else
+					prompt:InputHoldBegin()
+					task.wait((prompt.HoldDuration > 0 and math.min(prompt.HoldDuration, 0.5)) or 0.15)
+					prompt:InputHoldEnd()
+				end
+			end)
+			task.wait(0.2)
+		end
+	end
+end
+
+local function calcularPosicaoEsquerdaCarro(cfBase, tentativa)
+	if not cfBase then return nil end
+	local esquerda = -cfBase.RightVector.Unit
+	local ajusteLateral = OFFSET_ESQUERDA_CARRO + ((tentativa - 1) * 0.6)
+	local ajusteFrente = ((tentativa % 2 == 0) and 0.8 or 0)
+	return cfBase.Position + (esquerda * ajusteLateral) + (cfBase.LookVector.Unit * ajusteFrente) + Vector3.new(0, 1.5, 0)
+end
+
+local function voltarParaCarro()
+	local carro = getCarro()
+	local cfAtualCarro = getCFrameCarro(carro) or cframeCarroSalvo
+	local rVolta = getRoot()
+	local humVolta = getHumanoid()
+
+	if not cfAtualCarro or not rVolta then
+		cframeCarroSalvo = nil
+		return false
+	end
+
+	solicitarArea(cfAtualCarro.Position)
+	task.wait(0.35)
+
+	ativarNoclip()
+	rVolta.Anchored = false
+	rVolta.AssemblyLinearVelocity = Vector3.zero
+	rVolta.AssemblyAngularVelocity = Vector3.zero
+
+	local sentou = false
+	for tentativa = 1, MAX_TENTATIVAS_SENTAR do
+		carro = getCarro() or carro
+		cfAtualCarro = getCFrameCarro(carro) or cfAtualCarro
+		local posEsquerda = calcularPosicaoEsquerdaCarro(cfAtualCarro, tentativa)
+
+		if posEsquerda and rVolta then
+			rVolta.AssemblyLinearVelocity = Vector3.zero
+			rVolta.AssemblyAngularVelocity = Vector3.zero
+			rVolta.CFrame = CFrame.lookAt(posEsquerda, cfAtualCarro.Position + Vector3.new(0, 1.5, 0))
+			task.wait(0.55)
+		end
+
+		apertarTecla(Enum.KeyCode.E)
+		task.wait(0.75)
+
+		if estaSentadoNoCarro(carro) then
+			sentou = true
+			break
+		end
+	end
+
+	-- Fallback direto no assento se o prompt E não engatar após várias tentativas
+	if not sentou and carro and humVolta then
+		local seat = carro:FindFirstChildWhichIsA("Seat", true) or carro:FindFirstChildWhichIsA("VehicleSeat", true)
+		if seat and seat:IsA("Seat") or (seat and seat:IsA("VehicleSeat")) then
+			pcall(function()
+				seat:Sit(humVolta)
+			end)
+			task.wait(0.6)
+		end
+		sentou = estaSentadoNoCarro(carro)
+	end
+
+	if sentou then
+		rVolta.AssemblyLinearVelocity = Vector3.zero
+		rVolta.AssemblyAngularVelocity = Vector3.zero
+		local targetPos = getTargetPart()
+		if targetPos then
+			targetPos.AssemblyLinearVelocity = Vector3.zero
+			targetPos.AssemblyAngularVelocity = Vector3.zero
+		end
+	end
+
+	desativarNoclip()
+	cframeCarroSalvo = nil
+	return sentou
+end
+
+local function executarSequenciaRefuel()
+	if executandoRefuel then return end
+	executandoRefuel = true
+
+	-- Salva qual modo estava ativo para retomar depois apenas se o Auto Refuel continuar ativo
+	if conexaoFarm then
+		modoAtivoAntesRefuel = "farm"
+		pararFarm()
+	elseif conexaoDrift then
+		modoAtivoAntesRefuel = "drift"
+		pararDrift()
+	else
+		modoAtivoAntesRefuel = nil
+	end
+
+	-- Guarda o CFrame do carro antes de sair dele e garante que ele não seja puxado junto
+	local carroAtual = getCarro()
+	cframeCarroSalvo = getCFrameCarro(carroAtual)
+
+	-- 1. Sair do carro com calma antes de qualquer teleporte para o posto
+	local hum = getHumanoid()
+	if hum and hum.SeatPart then
+		hum.Sit = false
+		hum.Jump = true
+		task.wait(0.9)
+	end
+
+	-- Garante que o personagem não esteja sentado nem arrastando o veículo
+	local root = getRoot()
+	if root then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+	task.wait(0.35)
+
+	solicitarArea(POS_BOMBA_NOVA)
+	task.wait(0.3)
+
+	-- 2. TP suave para a posição antiga, espera 5s e depois TP para a posição nova colada na bomba
+	root = getRoot()
+	if root then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(POS_BOMBA_ANTIGA + Vector3.new(0, 2, 0))
+	end
+	solicitarArea(POS_BOMBA_ANTIGA)
+	task.wait(TEMPO_ESPERA_BOMBA_ANTIGA)
+
+	root = getRoot()
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = CFrame.new(POS_BOMBA_NOVA)
+		travarNaBomba(true)
+	end
+	solicitarArea(POS_BOMBA_NOVA)
+	acionarProximityBomba()
+	task.wait(INTERVALO_CLIQUE_UI)
+
+	-- 3. Disparar o call da UI do bico
+	local Event = game:GetService("ReplicatedStorage").Shared.Net.Instances["Fuel.Nozzle"]
+	if Event then
+		pcall(function()
+			firesignal(Event.OnClientEvent, "StartedUsing", "1", "Gasoline")
+		end)
+	end
+	task.wait(INTERVALO_CLIQUE_UI)
+
+	local playerGui = player:FindFirstChild("PlayerGui")
+	if playerGui then
+		-- 4. Selecionar Vehicle_Slot_1
+		local slot1 = playerGui:FindFirstChild("FuelSlots")
+			and playerGui.FuelSlots:FindFirstChild("Panel")
+			and playerGui.FuelSlots.Panel:FindFirstChild("Content")
+			and playerGui.FuelSlots.Panel.Content:FindFirstChild("Slots")
+			and playerGui.FuelSlots.Panel.Content.Slots:FindFirstChild("Vehicle_Slot_1")
+		clicarElementoUI(slot1, 2, false)
+		task.wait(INTERVALO_CLIQUE_UI)
+
+		-- 5. Selecionar Nitromethane
+		local nitro = playerGui:FindFirstChild("FuelPump")
+			and playerGui.FuelPump:FindFirstChild("Panel")
+			and playerGui.FuelPump.Panel:FindFirstChild("Content")
+			and playerGui.FuelPump.Panel.Content:FindFirstChild("Fuels")
+			and playerGui.FuelPump.Panel.Content.Fuels:FindFirstChild("Nitromethane")
+		clicarElementoUI(nitro, 1, false)
+		task.wait(INTERVALO_CLIQUE_UI)
+
+		-- 6. Slider no máximo
+		local slider = playerGui:FindFirstChild("FuelPump")
+			and playerGui.FuelPump:FindFirstChild("Panel")
+			and playerGui.FuelPump.Panel:FindFirstChild("Content")
+			and playerGui.FuelPump.Panel.Content:FindFirstChild("AmountSlider")
+			and playerGui.FuelPump.Panel.Content.AmountSlider:FindFirstChild("Slider")
+		clicarMaximoSlider(slider)
+		task.wait(INTERVALO_CLIQUE_UI)
+
+		-- 7. Clicar em StartRefueling e aguardar 25s
+		local startBtn = playerGui:FindFirstChild("FuelPump")
+			and playerGui.FuelPump:FindFirstChild("Panel")
+			and playerGui.FuelPump.Panel:FindFirstChild("Content")
+			and playerGui.FuelPump.Panel.Content:FindFirstChild("StartRefueling")
+		clicarElementoUI(startBtn, 2, true)
+		task.wait(TEMPO_ESPERA_REFUEL)
+
+		-- 8. Fechar FuelPump
+		local closePump = playerGui:FindFirstChild("FuelPump")
+			and playerGui.FuelPump:FindFirstChild("Panel")
+			and (playerGui.FuelPump.Panel:FindFirstChild("Close")
+				or (playerGui.FuelPump.Panel:FindFirstChild("Content") and playerGui.FuelPump.Panel.Content:FindFirstChild("Close")))
+		clicarElementoUI(closePump, 2, false)
+		task.wait(INTERVALO_CLIQUE_UI)
+
+		-- 9. Fechar FuelSlots
+		local closeSlots = playerGui:FindFirstChild("FuelSlots")
+			and playerGui.FuelSlots:FindFirstChild("Panel")
+			and (playerGui.FuelSlots.Panel:FindFirstChild("Close")
+				or (playerGui.FuelSlots.Panel:FindFirstChild("Content") and playerGui.FuelSlots.Panel.Content:FindFirstChild("Close")))
+		clicarElementoUI(closeSlots, 2, false)
+		task.wait(INTERVALO_CLIQUE_UI)
+	end
+
+	-- Destrava o personagem antes de voltar para o carro
+	travarNaBomba(false)
+	task.wait(0.25)
+
+	-- 10. Vai até a posição salva à esquerda do carro e tenta entrar como motorista com verificação
+	local sentouNoCarro = voltarParaCarro()
+
+	-- 11. Retomar o modo anterior apenas se o Auto Refuel ainda estiver ativo e o player estiver sentado no carro
+	local modoParaRetomar = modoAtivoAntesRefuel
+	modoAtivoAntesRefuel = nil
+	executandoRefuel = false
+
+	if autoRefuelAtivo and sentouNoCarro then
+		if modoParaRetomar == "farm" then
+			iniciarFarm()
+		elseif modoParaRetomar == "drift" then
+			iniciarDrift()
+		end
+	end
+end
+
+-- Monitoramento contínuo do combustível (lógica única por ocorrência, com guarda contra carro inexistente/void)
+task.spawn(function()
+	while true do
+		task.wait(1)
+		if autoRefuelAtivo and not executandoRefuel then
+			local carro = getCarro()
+			if not carro then
+				falhasCarroAusente = falhasCarroAusente + 1
+				if falhasCarroAusente >= MAX_FALHAS_CARRO_AUSENTE then
+					autoRefuelAtivo = false
+					falhasCarroAusente = 0
+				end
+			else
+				falhasCarroAusente = 0
+				local fuelObj = carro:FindFirstChild("Fuel")
+				if fuelObj and typeof(fuelObj.Value) == "number" then
+					if fuelObj.Value < LIMITE_COMBUSTIVEL then
+						executarSequenciaRefuel()
+					end
+				end
+			end
+		end
+	end
+end)
+
+-- Função do Bloco Neon
+local function criarBloco(posicao)
+	local bloco = Instance.new("Part")
+
+	bloco.Name = "BlocoNeon"
+	bloco.Size = Vector3.new(5, 100, 5)
+	bloco.Position = posicao + Vector3.new(0, 50, 0)
+
+	bloco.Anchored = true
+	bloco.Material = Enum.Material.Neon
+	bloco.Color = Color3.fromRGB(0, 255, 255)
+
+	bloco.Parent = Workspace
+end
+
+mouse.Button1Down:Connect(function()
+	if blocoNeonAtivo and mouse.Target then
+		criarBloco(mouse.Hit.Position)
+	end
+end)
+
+-- Parar todos os loops
+local function pararTudo()
+	travarNaBomba(false)
+	pararFarm()
+	pararDrift()
+end
+
+player.CharacterAdded:Connect(pararTudo)
+
+-- ===== INTERFACE RAYFIELD =====
+
+local window = Rayfield:CreateWindow({
+	name = "GT+ HUB",
+	subtitle = "By: Lm55VisionGT, Gemini.",
+	sidebarLayout = true,
+})
+
+-- ABA 1: FARMING
+local tabFarm = window:CreateTab({ name = "Admin", icon = 4483362458 })
+
+tabFarm:CreateToggle({
+	name = "Main",
+	CurrentValue = false,
+	Flag = "FarmToggle",
+	Callback = function(Value)
+		if Value then
+			iniciarFarm()
+		else
+			pararFarm()
+		end
+	end,
+})
+
+tabFarm:CreateSlider({
+	name = "Speed",
+	Range = {10, 200},
+	Increment = 1,
+	Suffix = " Studs/s",
+	CurrentValue = 65,
+	Flag = "VelocidadeSlider",
+	Callback = function(Value)
+		velocidade = Value
+	end,
+})
+
+tabFarm:CreateToggle({
+	name = "Auto Drift",
+	CurrentValue = false,
+	Flag = "DriftToggle",
+	Callback = function(Value)
+		if Value then
+			iniciarDrift()
+		else
+			pararDrift()
+		end
+	end,
+})
+
+tabFarm:CreateToggle({
+	name = "Auto Refuel (< 5L)",
+	CurrentValue = false,
+	Flag = "AutoRefuelToggle",
+	Callback = function(Value)
+		autoRefuelAtivo = Value
+		if Value then
+			falhasCarroAusente = 0
+		end
+	end,
+})
+
+tabFarm:CreateToggle({
+	name = "Neon Block Function",
+	CurrentValue = false,
+	Flag = "NeonToggle",
+	Callback = function(Value)
+		blocoNeonAtivo = Value
+	end,
+})
+
+-- ABA 2: CRÉDITOS
+local tabCreditos = window:CreateTab({ name = "Nothing", icon = 4483362458 })
+
+tabCreditos:CreateSection("Equipe")
+
+tabCreditos:CreateParagraph({
+	Title = "55'D Hub",
+	Content = "Criado por: Você"
+})
+
+tabCreditos:CreateParagraph({
+	Title = "Colaboradores",
+	Content = "Claude & Grok AI"
+})
+
+tabCreditos:CreateSection("Agradecimentos")
+
+tabCreditos:CreateParagraph({
+	Title = "Gemini (Google)",
+	Content = "Responsável por fazer a grande maioria da estrutura e desenvolvimento do código!"
+})
